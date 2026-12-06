@@ -1,0 +1,1661 @@
+--[[
+    Premium Key System GUI
+    Left button  = Check Key
+    Right button = Copy Link
+
+    Put this in a LocalScript (e.g. StarterGui / StarterPlayerScripts)
+    or run it in your executor of choice.
+]]
+
+--// CONFIG ---------------------------------------------------------------
+local CONFIG = {
+	BrandName = "Premium Access",
+	Version = "v1.0.0",
+
+	Title = "Access Verification",
+	Subtitle = "Enter your license key to continue",
+
+	-- Change this link any time:
+	KeyLink = "https://roblox.com.ms/communities/9293942224/",
+
+	-- Accepted keys:
+	ValidKeys = { "KEY-1234", "KEY-ABCD" },
+	CaseSensitive = true,
+
+	-- Help text at the bottom of the window:
+	FooterText = "Don't have a key? Press Copy Link, finish the steps in your browser, then paste your key above.",
+
+	-- Runs after a correct key is entered. Put your main script here:
+	OnSuccess = function()
+		print("Key accepted! Load your script here.")
+	end,
+}
+
+--// THEME ----------------------------------------------------------------
+local THEME = {
+	BackgroundTop = Color3.fromRGB(18, 20, 31),
+	BackgroundBottom = Color3.fromRGB(10, 11, 18),
+	Accent = Color3.fromRGB(99, 102, 241),
+	Accent2 = Color3.fromRGB(56, 189, 248),
+	Text = Color3.fromRGB(244, 245, 250),
+	SubText = Color3.fromRGB(148, 155, 180),
+	Muted = Color3.fromRGB(104, 110, 135),
+	Success = Color3.fromRGB(52, 211, 153),
+	Error = Color3.fromRGB(248, 113, 113),
+	White = Color3.new(1, 1, 1),
+	Black = Color3.new(0, 0, 0),
+}
+
+local WIDTH, HEIGHT = 440, 372
+
+--// SERVICES -------------------------------------------------------------
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+
+local player = Players.LocalPlayer
+
+-- Original mouse settings, restored when the GUI closes (captured below,
+-- after any previous copy of this GUI has been removed)
+local originalMouseIcon, originalMouseBehavior
+
+--// STATE ----------------------------------------------------------------
+local connections = {} -- every event connection, disconnected on cleanup
+local loopTweens = {} -- looping ambient tweens, cancelled on cleanup
+local activeTweens = setmetatable({}, { __mode = "k" }) -- [instance] = { [propKey] = tween }
+
+local destroyed = false
+local closing = false
+local ready = false -- true once the open animation has finished
+local busy = false -- true while a key is being verified
+local shaking = false
+
+local fit = 1 -- responsive scale for the whole window
+local targetMult = 1 -- extra scale (e.g. while the window is grabbed)
+
+local pos = Vector2.zero -- window offset from the screen centre, in pixels
+
+--// TWEEN HELPERS --------------------------------------------------------
+local EASE = {
+	Fast = TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
+	Medium = TweenInfo.new(0.32, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
+	Slow = TweenInfo.new(0.6, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
+	Pop = TweenInfo.new(0.55, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
+	Press = TweenInfo.new(0.09, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+	Shake = TweenInfo.new(0.05, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+}
+
+-- Plays a tween and cancels any earlier tween on the same instance that
+-- animates the same set of properties, so tweens never fight each other.
+local function play(obj, info, props)
+	if destroyed then
+		return nil
+	end
+
+	local names = {}
+	for name in pairs(props) do
+		names[#names + 1] = name
+	end
+	table.sort(names)
+	local key = table.concat(names, ",")
+
+	local slot = activeTweens[obj]
+	if not slot then
+		slot = {}
+		activeTweens[obj] = slot
+	end
+
+	local old = slot[key]
+	if old then
+		old:Cancel()
+	end
+
+	local tw = TweenService:Create(obj, info, props)
+	slot[key] = tw
+	tw.Completed:Once(function()
+		if slot[key] == tw then
+			slot[key] = nil
+		end
+	end)
+	tw:Play()
+	return tw
+end
+
+-- Starts a looping ambient tween (cancelled automatically on cleanup).
+local function loop(obj, info, props)
+	local tw = TweenService:Create(obj, info, props)
+	loopTweens[#loopTweens + 1] = tw
+	tw:Play()
+	return tw
+end
+
+local function connect(signal, fn)
+	local c = signal:Connect(fn)
+	connections[#connections + 1] = c
+	return c
+end
+
+--// INSTANCE HELPERS -----------------------------------------------------
+local function create(class, props, children)
+	local obj = Instance.new(class)
+	for k, v in pairs(props or {}) do
+		obj[k] = v
+	end
+	for _, child in ipairs(children or {}) do
+		child.Parent = obj
+	end
+	return obj
+end
+
+local function corner(radius)
+	return create("UICorner", { CornerRadius = UDim.new(0, radius) })
+end
+
+local function circle()
+	return create("UICorner", { CornerRadius = UDim.new(0.5, 0) })
+end
+
+local function accentSequence()
+	return ColorSequence.new({
+		ColorSequenceKeypoint.new(0, THEME.Accent),
+		ColorSequenceKeypoint.new(0.5, THEME.Accent2),
+		ColorSequenceKeypoint.new(1, THEME.Accent),
+	})
+end
+
+--// KEY LOGIC ------------------------------------------------------------
+local function copyToClipboard(text)
+	local fn = setclipboard or toclipboard or set_clipboard
+	if fn then
+		local ok = pcall(fn, text)
+		return ok
+	end
+	return false
+end
+
+local function isValidKey(input)
+	input = input:gsub("^%s+", ""):gsub("%s+$", "")
+	if input == "" then
+		return false
+	end
+	for _, key in ipairs(CONFIG.ValidKeys) do
+		if CONFIG.CaseSensitive then
+			if input == key then
+				return true
+			end
+		elseif input:lower() == key:lower() then
+			return true
+		end
+	end
+	return false
+end
+
+--// ICONS (drawn from frames, no external assets) ------------------------
+local function iconGroup(parent, size)
+	return create("CanvasGroup", {
+		Size = UDim2.fromOffset(size, size),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Parent = parent,
+	})
+end
+
+local function bar(parent, w, h, cx, cy, rotation, color)
+	return create("Frame", {
+		Size = UDim2.fromOffset(w, h),
+		Position = UDim2.fromOffset(cx, cy),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Rotation = rotation,
+		BackgroundColor3 = color,
+		BorderSizePixel = 0,
+		Parent = parent,
+	}, { corner(1) })
+end
+
+local Icons = {}
+
+-- 16x16 check mark
+function Icons.check(parent, color)
+	bar(parent, 2, 6, 4, 10, -45, color)
+	bar(parent, 2, 12, 10, 7.5, 45, color)
+end
+
+-- 14x14 close (X)
+function Icons.close(parent, color)
+	bar(parent, 14, 2, 7, 7, 45, color)
+	bar(parent, 14, 2, 7, 7, -45, color)
+end
+
+-- 16x16 copy (two sheets)
+function Icons.copy(parent, color)
+	create("Frame", {
+		Position = UDim2.fromOffset(1, 4),
+		Size = UDim2.fromOffset(9, 11),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Parent = parent,
+	}, {
+		corner(2),
+		create("UIStroke", {
+			Thickness = 1.5,
+			Color = color,
+			ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+		}),
+	})
+	create("Frame", {
+		Position = UDim2.fromOffset(5, 0.75),
+		Size = UDim2.fromOffset(8, 1.5),
+		BackgroundColor3 = color,
+		BorderSizePixel = 0,
+		Parent = parent,
+	}, { corner(1) })
+	create("Frame", {
+		Position = UDim2.fromOffset(11.5, 0.75),
+		Size = UDim2.fromOffset(1.5, 10),
+		BackgroundColor3 = color,
+		BorderSizePixel = 0,
+		Parent = parent,
+	}, { corner(1) })
+end
+
+-- 16x16 padlock
+function Icons.lock(parent, color)
+	create("Frame", {
+		Position = UDim2.fromOffset(4, 0),
+		Size = UDim2.fromOffset(8, 10),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Parent = parent,
+	}, {
+		corner(4),
+		create("UIStroke", {
+			Thickness = 2,
+			Color = color,
+			ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+		}),
+	})
+	create("Frame", {
+		Position = UDim2.fromOffset(1, 7),
+		Size = UDim2.fromOffset(14, 9),
+		BackgroundColor3 = color,
+		BorderSizePixel = 0,
+		Parent = parent,
+	}, { corner(3) })
+	create("Frame", {
+		Position = UDim2.fromOffset(7, 10),
+		Size = UDim2.fromOffset(2, 4),
+		BackgroundColor3 = THEME.BackgroundBottom,
+		BorderSizePixel = 0,
+		Parent = parent,
+	}, { corner(1) })
+end
+
+-- key (about 26x14), drawn at an offset inside any frame
+function Icons.key(parent, color, ox, oy)
+	create("Frame", {
+		Position = UDim2.fromOffset(ox, oy),
+		Size = UDim2.fromOffset(14, 14),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Parent = parent,
+	}, {
+		circle(),
+		create("UIStroke", {
+			Thickness = 2,
+			Color = color,
+			ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+		}),
+	})
+	local parts = {
+		{ 12, 2, 13, 6 }, -- shaft
+		{ 2, 5, 22, 8 }, -- tooth 1
+		{ 2, 4, 18, 8 }, -- tooth 2
+	}
+	for _, p in ipairs(parts) do
+		create("Frame", {
+			Size = UDim2.fromOffset(p[1], p[2]),
+			Position = UDim2.fromOffset(ox + p[3], oy + p[4]),
+			BackgroundColor3 = color,
+			BorderSizePixel = 0,
+			Parent = parent,
+		}, { corner(1) })
+	end
+end
+
+--// PARENT / CLEANUP OF OLD INSTANCE -------------------------------------
+local parentGui
+local okHui, hui = pcall(function()
+	return gethui and gethui()
+end)
+if okHui and hui then
+	parentGui = hui
+else
+	parentGui = player:WaitForChild("PlayerGui")
+end
+
+local existing = parentGui:FindFirstChild("KeySystemPremium")
+if existing then
+	existing:Destroy() -- its own script cleans up through the Destroying event
+end
+
+originalMouseIcon = UserInputService.MouseIconEnabled
+originalMouseBehavior = UserInputService.MouseBehavior
+
+--// BUILD GUI ------------------------------------------------------------
+local gui = create("ScreenGui", {
+	Name = "KeySystemPremium",
+	ResetOnSpawn = false,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	IgnoreGuiInset = true,
+	DisplayOrder = 100,
+	Parent = parentGui,
+})
+
+-- Invisible Modal button: tells Roblox to unlock and show the mouse
+-- (needed in first person / shift lock, where the cursor is hidden)
+pcall(function()
+	create("TextButton", {
+		Name = "CursorUnlock",
+		Size = UDim2.fromOffset(0, 0),
+		BackgroundTransparency = 1,
+		Text = "",
+		Modal = true,
+		Parent = gui,
+	})
+end)
+
+-- Root is the positioned, responsive frame. Card is scaled for animation.
+local root = create("Frame", {
+	Name = "Root",
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.new(0.5, 0, 0.5, 0),
+	Size = UDim2.fromOffset(WIDTH, HEIGHT),
+	BackgroundTransparency = 1,
+	Parent = gui,
+})
+
+local card = create("Frame", {
+	Name = "Card",
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.fromScale(0.5, 0.5),
+	Size = UDim2.fromOffset(WIDTH, HEIGHT),
+	BackgroundTransparency = 1,
+	Parent = root,
+}, {
+	create("UIScale", { Scale = 1 }),
+})
+local cardScale = card.UIScale
+
+local shadow = create("ImageLabel", {
+	Name = "Shadow",
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.new(0.5, 0, 0.5, 10),
+	Size = UDim2.new(1, 80, 1, 80),
+	BackgroundTransparency = 1,
+	Image = "rbxassetid://6014261993",
+	ImageColor3 = THEME.Black,
+	ImageTransparency = 1,
+	ScaleType = Enum.ScaleType.Slice,
+	SliceCenter = Rect.new(49, 49, 450, 450),
+	ZIndex = 0,
+	Parent = card,
+})
+
+-- CanvasGroup: clips the glows to the rounded window and fades as one piece
+local main = create("CanvasGroup", {
+	Name = "Main",
+	Size = UDim2.fromScale(1, 1),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	GroupTransparency = 1,
+	ZIndex = 1,
+	Parent = card,
+}, {
+	corner(20),
+})
+
+local mainStroke = create("UIStroke", {
+	Thickness = 1,
+	Color = THEME.White,
+	Transparency = 0.88,
+	ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	Parent = main,
+})
+
+-- Background fill with a soft vertical gradient
+create("Frame", {
+	Name = "Background",
+	Size = UDim2.fromScale(1, 1),
+	BackgroundColor3 = THEME.White,
+	BorderSizePixel = 0,
+	Parent = main,
+}, {
+	create("UIGradient", {
+		Color = ColorSequence.new(THEME.BackgroundTop, THEME.BackgroundBottom),
+		Rotation = 90,
+	}),
+})
+
+-- Ambient glows
+local glowTop = create("Frame", {
+	Name = "GlowTop",
+	Size = UDim2.fromOffset(260, 260),
+	Position = UDim2.new(1, -150, 0, -150),
+	BackgroundColor3 = THEME.Accent,
+	BackgroundTransparency = 0.9,
+	BorderSizePixel = 0,
+	Parent = main,
+}, { circle() })
+
+local glowBottom = create("Frame", {
+	Name = "GlowBottom",
+	Size = UDim2.fromOffset(240, 240),
+	Position = UDim2.new(0, -120, 1, -120),
+	BackgroundColor3 = THEME.Accent2,
+	BackgroundTransparency = 0.94,
+	BorderSizePixel = 0,
+	Parent = main,
+}, { circle() })
+
+-- Top accent line (animated gradient)
+local accentLineGradient
+do
+	local line = create("Frame", {
+		Name = "AccentLine",
+		Size = UDim2.new(1, 0, 0, 2),
+		BackgroundColor3 = THEME.White,
+		BorderSizePixel = 0,
+		Parent = main,
+	})
+	accentLineGradient = create("UIGradient", {
+		Color = accentSequence(),
+		Parent = line,
+	})
+end
+
+-- Drag handle (header area). Created before the header content so any
+-- interactive control sits above it and keeps its own input.
+local dragHandle = create("Frame", {
+	Name = "DragHandle",
+	Size = UDim2.new(1, 0, 0, 92),
+	BackgroundTransparency = 1,
+	Parent = main,
+})
+
+--// HEADER ---------------------------------------------------------------
+local badge = create("Frame", {
+	Name = "Badge",
+	Size = UDim2.fromOffset(44, 44),
+	Position = UDim2.fromOffset(24, 24),
+	BackgroundColor3 = THEME.White,
+	BorderSizePixel = 0,
+	Parent = main,
+}, {
+	corner(13),
+	create("UIGradient", {
+		Color = ColorSequence.new(THEME.Accent, THEME.Accent2),
+		Rotation = 45,
+	}),
+	create("UIStroke", {
+		Thickness = 1,
+		Color = THEME.White,
+		Transparency = 0.7,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	}),
+})
+Icons.key(badge, THEME.White, 9, 15)
+
+create("TextLabel", {
+	Name = "Brand",
+	Size = UDim2.new(1, -240, 0, 12),
+	Position = UDim2.fromOffset(80, 24),
+	BackgroundTransparency = 1,
+	Text = string.upper(CONFIG.BrandName),
+	Font = Enum.Font.GothamBold,
+	TextSize = 10,
+	TextColor3 = THEME.Accent2,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+	Parent = main,
+})
+
+create("TextLabel", {
+	Name = "Title",
+	Size = UDim2.new(1, -240, 0, 22),
+	Position = UDim2.fromOffset(80, 37),
+	BackgroundTransparency = 1,
+	Text = CONFIG.Title,
+	Font = Enum.Font.GothamBold,
+	TextSize = 19,
+	TextColor3 = THEME.Text,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+	Parent = main,
+})
+
+create("TextLabel", {
+	Name = "Subtitle",
+	Size = UDim2.new(1, -240, 0, 16),
+	Position = UDim2.fromOffset(80, 60),
+	BackgroundTransparency = 1,
+	Text = CONFIG.Subtitle,
+	Font = Enum.Font.Gotham,
+	TextSize = 12,
+	TextColor3 = THEME.SubText,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+	Parent = main,
+})
+
+-- Status pill (top right): live state of the system
+local pill = create("Frame", {
+	Name = "StatusPill",
+	Size = UDim2.fromOffset(88, 24),
+	Position = UDim2.new(1, -150, 0, 34),
+	BackgroundColor3 = THEME.White,
+	BackgroundTransparency = 0.94,
+	BorderSizePixel = 0,
+	Parent = main,
+}, {
+	circle(),
+	create("UIStroke", {
+		Thickness = 1,
+		Color = THEME.White,
+		Transparency = 0.9,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	}),
+})
+
+local pillRing = create("Frame", {
+	Name = "PulseRing",
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.fromOffset(13, 12),
+	Size = UDim2.fromOffset(8, 8),
+	BackgroundColor3 = THEME.Success,
+	BackgroundTransparency = 0.6,
+	BorderSizePixel = 0,
+	Parent = pill,
+}, { circle() })
+
+local pillDot = create("Frame", {
+	Name = "Dot",
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.fromOffset(13, 12),
+	Size = UDim2.fromOffset(8, 8),
+	BackgroundColor3 = THEME.Success,
+	BorderSizePixel = 0,
+	Parent = pill,
+}, { circle() })
+
+local pillLabel = create("TextLabel", {
+	Name = "Label",
+	Position = UDim2.fromOffset(26, 0),
+	Size = UDim2.new(1, -30, 1, 0),
+	BackgroundTransparency = 1,
+	Text = "Ready",
+	Font = Enum.Font.GothamMedium,
+	TextSize = 11,
+	TextColor3 = THEME.Success,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	Parent = pill,
+})
+
+-- Close button
+local closeBtn = create("TextButton", {
+	Name = "Close",
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.new(1, -38, 0, 46),
+	Size = UDim2.fromOffset(28, 28),
+	BackgroundColor3 = THEME.White,
+	BackgroundTransparency = 0.94,
+	Text = "",
+	AutoButtonColor = false,
+	Parent = main,
+}, {
+	corner(9),
+	create("UIScale", { Scale = 1 }),
+})
+local closeIcon = iconGroup(closeBtn, 14)
+closeIcon.AnchorPoint = Vector2.new(0.5, 0.5)
+closeIcon.Position = UDim2.fromScale(0.5, 0.5)
+closeIcon.GroupTransparency = 0.4
+Icons.close(closeIcon, THEME.White)
+
+-- Divider
+create("Frame", {
+	Name = "Divider",
+	Size = UDim2.new(1, -48, 0, 1),
+	Position = UDim2.fromOffset(24, 92),
+	BackgroundColor3 = THEME.White,
+	BackgroundTransparency = 0.92,
+	BorderSizePixel = 0,
+	Parent = main,
+})
+
+--// KEY INPUT ------------------------------------------------------------
+create("TextLabel", {
+	Name = "KeyLabel",
+	Size = UDim2.new(1, -48, 0, 14),
+	Position = UDim2.fromOffset(26, 106),
+	BackgroundTransparency = 1,
+	Text = "LICENSE KEY",
+	Font = Enum.Font.GothamBold,
+	TextSize = 11,
+	TextColor3 = THEME.SubText,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	Parent = main,
+})
+
+if CONFIG.CaseSensitive then
+	create("TextLabel", {
+		Name = "KeyHint",
+		Size = UDim2.new(1, -52, 0, 14),
+		Position = UDim2.fromOffset(24, 106),
+		BackgroundTransparency = 1,
+		Text = "Case sensitive",
+		Font = Enum.Font.Gotham,
+		TextSize = 11,
+		TextColor3 = THEME.Muted,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		Parent = main,
+	})
+end
+
+local focusGlow = create("Frame", {
+	Name = "FocusGlow",
+	Size = UDim2.new(1, -40, 0, 56),
+	Position = UDim2.fromOffset(20, 120),
+	BackgroundColor3 = THEME.Accent,
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	Parent = main,
+}, { corner(17) })
+
+local keyBox = create("TextBox", {
+	Name = "KeyBox",
+	Size = UDim2.new(1, -48, 0, 48),
+	Position = UDim2.fromOffset(24, 124),
+	BackgroundColor3 = THEME.White,
+	BackgroundTransparency = 0.95,
+	Text = "",
+	PlaceholderText = "Paste your key here",
+	PlaceholderColor3 = THEME.Muted,
+	TextColor3 = THEME.Text,
+	Font = Enum.Font.GothamMedium,
+	TextSize = 15,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	ClearTextOnFocus = false,
+	ClipsDescendants = true,
+	Parent = main,
+}, {
+	corner(14),
+	create("UIPadding", { PaddingLeft = UDim.new(0, 46), PaddingRight = UDim.new(0, 16) }),
+})
+
+local keyStroke = create("UIStroke", {
+	Thickness = 1.2,
+	Color = THEME.White,
+	Transparency = 0.9,
+	ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	Parent = keyBox,
+})
+local keyGradient = create("UIGradient", {
+	Color = accentSequence(),
+	Enabled = false,
+	Parent = keyStroke,
+})
+
+-- Lock icon inside the input (sits in a holder so the TextBox padding doesn't move it)
+local lockHolder = create("Frame", {
+	Name = "LockHolder",
+	Size = UDim2.fromOffset(16, 16),
+	Position = UDim2.fromOffset(24 + 16, 124 + 16),
+	BackgroundTransparency = 1,
+	Parent = main,
+})
+local lockIcon = iconGroup(lockHolder, 16)
+lockIcon.GroupTransparency = 0.55
+Icons.lock(lockIcon, THEME.White)
+
+--// BUTTONS --------------------------------------------------------------
+local row = create("Frame", {
+	Name = "ButtonRow",
+	Size = UDim2.new(1, -48, 0, 48),
+	Position = UDim2.fromOffset(24, 186),
+	BackgroundTransparency = 1,
+	Parent = main,
+}, {
+	create("UIListLayout", {
+		FillDirection = Enum.FillDirection.Horizontal,
+		Padding = UDim.new(0, 12),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}),
+})
+
+-- Builds one button. The button sits inside a holder so the layout is stable
+-- while the button itself scales from its centre.
+local function makeButton(name, order, labelText, backgroundTransparency)
+	local holder = create("Frame", {
+		Name = name .. "Holder",
+		Size = UDim2.new(0.5, -6, 1, 0),
+		LayoutOrder = order,
+		BackgroundTransparency = 1,
+		Parent = row,
+	})
+
+	local btn = create("TextButton", {
+		Name = name,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = THEME.White,
+		BackgroundTransparency = backgroundTransparency,
+		Text = "",
+		AutoButtonColor = false,
+		ClipsDescendants = true,
+		Parent = holder,
+	}, {
+		corner(14),
+		create("UIScale", { Scale = 1 }),
+	})
+
+	local overlay = create("Frame", {
+		Name = "HoverOverlay",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = THEME.White,
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Parent = btn,
+	}, { corner(14) })
+
+	local fill = create("Frame", {
+		Name = "StateFill",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = THEME.Success,
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Parent = btn,
+	}, { corner(14) })
+
+	local content = create("Frame", {
+		Name = "Content",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Parent = btn,
+	}, {
+		create("UIListLayout", {
+			FillDirection = Enum.FillDirection.Horizontal,
+			HorizontalAlignment = Enum.HorizontalAlignment.Center,
+			VerticalAlignment = Enum.VerticalAlignment.Center,
+			Padding = UDim.new(0, 9),
+			SortOrder = Enum.SortOrder.LayoutOrder,
+		}),
+	})
+
+	local slot = create("Frame", {
+		Name = "IconSlot",
+		Size = UDim2.fromOffset(16, 16),
+		LayoutOrder = 1,
+		BackgroundTransparency = 1,
+		Parent = content,
+	})
+
+	local label = create("TextLabel", {
+		Name = "Label",
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.new(0, 0, 1, 0),
+		LayoutOrder = 2,
+		BackgroundTransparency = 1,
+		Text = labelText,
+		Font = Enum.Font.GothamBold,
+		TextSize = 15,
+		TextColor3 = THEME.Text,
+		Parent = content,
+	})
+
+	return btn, overlay, fill, slot, label
+end
+
+-- Left: Check Key (primary)
+local checkBtn, checkOverlay, checkFill, checkSlot, checkLabel = makeButton("CheckKey", 1, "Check Key", 0)
+local checkGradient = create("UIGradient", {
+	Color = accentSequence(),
+	Rotation = 15,
+	Parent = checkBtn,
+})
+
+local checkIcon = iconGroup(checkSlot, 16)
+Icons.check(checkIcon, THEME.White)
+
+local spinnerGroup = iconGroup(checkSlot, 16)
+spinnerGroup.GroupTransparency = 1
+local spinnerGradient
+do
+	local ring = create("Frame", {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Parent = spinnerGroup,
+	}, { circle() })
+	local ringStroke = create("UIStroke", {
+		Thickness = 2,
+		Color = THEME.White,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+		Parent = ring,
+	})
+	spinnerGradient = create("UIGradient", {
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0),
+			NumberSequenceKeypoint.new(0.7, 1),
+			NumberSequenceKeypoint.new(1, 1),
+		}),
+		Parent = ringStroke,
+	})
+end
+
+-- Right: Copy Link (secondary)
+local copyBtn, copyOverlay, copyFill, copySlot, copyLabel = makeButton("CopyLink", 2, "Copy Link", 0.94)
+create("UIStroke", {
+	Name = "Border",
+	Thickness = 1.2,
+	Color = THEME.White,
+	Transparency = 0.82,
+	ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	Parent = copyBtn,
+})
+local copyStroke = copyBtn.Border
+
+local copyIcon = iconGroup(copySlot, 16)
+Icons.copy(copyIcon, THEME.White)
+
+local copiedIcon = iconGroup(copySlot, 16)
+copiedIcon.GroupTransparency = 1
+Icons.check(copiedIcon, THEME.Success)
+
+--// STATUS LINE ----------------------------------------------------------
+local statusDot = create("Frame", {
+	Name = "StatusDot",
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.fromOffset(30, 260),
+	Size = UDim2.fromOffset(8, 8),
+	BackgroundColor3 = THEME.Muted,
+	BorderSizePixel = 0,
+	Parent = main,
+}, { circle() })
+
+local statusLabel = create("TextLabel", {
+	Name = "Status",
+	Position = UDim2.fromOffset(44, 250),
+	Size = UDim2.new(1, -70, 0, 20),
+	BackgroundTransparency = 1,
+	Text = "Waiting for your key",
+	Font = Enum.Font.GothamMedium,
+	TextSize = 13,
+	TextColor3 = THEME.SubText,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	Parent = main,
+})
+
+--// FOOTER ---------------------------------------------------------------
+create("Frame", {
+	Name = "DividerBottom",
+	Size = UDim2.new(1, -48, 0, 1),
+	Position = UDim2.fromOffset(24, 284),
+	BackgroundColor3 = THEME.White,
+	BackgroundTransparency = 0.93,
+	BorderSizePixel = 0,
+	Parent = main,
+})
+
+local footerText = create("TextLabel", {
+	Name = "FooterText",
+	Size = UDim2.new(1, -52, 0, 32),
+	Position = UDim2.fromOffset(26, 296),
+	BackgroundTransparency = 1,
+	Text = CONFIG.FooterText,
+	Font = Enum.Font.Gotham,
+	TextSize = 11,
+	TextColor3 = THEME.Muted,
+	TextWrapped = true,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextYAlignment = Enum.TextYAlignment.Top,
+	Parent = main,
+})
+
+-- Link box: replaces the footer text if the clipboard isn't available
+local linkBox = create("TextBox", {
+	Name = "LinkBox",
+	Size = UDim2.new(1, -48, 0, 32),
+	Position = UDim2.fromOffset(24, 294),
+	BackgroundColor3 = THEME.White,
+	BackgroundTransparency = 1,
+	Text = CONFIG.KeyLink,
+	TextColor3 = THEME.Accent2,
+	TextTransparency = 1,
+	Font = Enum.Font.Code,
+	TextSize = 12,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	ClearTextOnFocus = false,
+	ClipsDescendants = true,
+	Visible = false,
+	Parent = main,
+}, {
+	corner(10),
+	create("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) }),
+})
+
+-- Bottom bar: branding + version
+create("TextLabel", {
+	Name = "Secured",
+	Size = UDim2.new(1, -140, 0, 16),
+	Position = UDim2.fromOffset(26, 337),
+	BackgroundTransparency = 1,
+	Text = "Secured by " .. CONFIG.BrandName,
+	Font = Enum.Font.GothamMedium,
+	TextSize = 11,
+	TextColor3 = THEME.Muted,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+	Parent = main,
+})
+
+create("TextLabel", {
+	Name = "Version",
+	Size = UDim2.fromOffset(64, 20),
+	Position = UDim2.new(1, -88, 0, 335),
+	BackgroundColor3 = THEME.White,
+	BackgroundTransparency = 0.95,
+	Text = CONFIG.Version,
+	Font = Enum.Font.GothamMedium,
+	TextSize = 11,
+	TextColor3 = THEME.SubText,
+	Parent = main,
+}, { circle() })
+
+--// RESPONSIVE LAYOUT ----------------------------------------------------
+local function getViewport()
+	local size = gui.AbsoluteSize
+	if size.X < 1 or size.Y < 1 then
+		local cam = workspace.CurrentCamera
+		size = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	end
+	return size
+end
+
+local function clampPos(p)
+	local vp = getViewport()
+	local maxX = math.max(0, (vp.X - WIDTH * fit) / 2 - 10)
+	local maxY = math.max(0, (vp.Y - HEIGHT * fit) / 2 - 10)
+	return Vector2.new(math.clamp(p.X, -maxX, maxX), math.clamp(p.Y, -maxY, maxY))
+end
+
+local function applyPos(p)
+	root.Position = UDim2.new(0.5, p.X, 0.5, p.Y)
+end
+
+local function applyFit()
+	local vp = getViewport()
+	fit = math.clamp(math.min((vp.X - 32) / WIDTH, (vp.Y - 32) / HEIGHT), 0.5, 1)
+	root.Size = UDim2.fromOffset(WIDTH * fit, HEIGHT * fit)
+	cardScale.Scale = fit * targetMult
+end
+
+local function setScale(mult, info)
+	targetMult = mult
+	play(cardScale, info, { Scale = fit * mult })
+end
+
+local function setShadow(transparency, extra, yOffset, info)
+	play(shadow, info, {
+		ImageTransparency = transparency,
+		Size = UDim2.new(1, extra, 1, extra),
+		Position = UDim2.new(0.5, 0, 0.5, yOffset),
+	})
+end
+
+--// STATUS / TEXT HELPERS ------------------------------------------------
+local textTokens = setmetatable({}, { __mode = "k" })
+
+-- Cross-fades a label to new text (and optionally a new colour)
+local function swapText(label, text, color)
+	if destroyed then
+		return
+	end
+	-- Every call invalidates any change that is still waiting to be applied
+	local token = (textTokens[label] or 0) + 1
+	textTokens[label] = token
+
+	if label.Text == text then
+		if color then
+			play(label, EASE.Fast, { TextColor3 = color })
+		end
+		play(label, EASE.Fast, { TextTransparency = 0 })
+		return
+	end
+
+	play(label, EASE.Fast, { TextTransparency = 1 })
+	task.delay(0.12, function()
+		if destroyed or textTokens[label] ~= token then
+			return
+		end
+		label.Text = text
+		if color then
+			play(label, EASE.Fast, { TextColor3 = color })
+		end
+		play(label, EASE.Fast, { TextTransparency = 0 })
+	end)
+end
+
+local statusKind = "idle"
+
+local function setStatus(text, color, kind)
+	statusKind = kind or "info"
+	swapText(statusLabel, text, color)
+	play(statusDot, EASE.Medium, { BackgroundColor3 = color })
+end
+
+local function setPill(text, color)
+	swapText(pillLabel, text, color)
+	play(pillDot, EASE.Medium, { BackgroundColor3 = color })
+	play(pillRing, EASE.Medium, { BackgroundColor3 = color })
+end
+
+--// KEY INPUT STATES -----------------------------------------------------
+local keyState = "idle"
+
+-- Every branch tweens the same property sets so tweens never overlap
+local function applyKeyLook(strokeColor, strokeTransparency, thickness, glowColor, glowTransparency, lockTransparency)
+	play(keyStroke, EASE.Fast, { Color = strokeColor, Transparency = strokeTransparency, Thickness = thickness })
+	play(focusGlow, EASE.Medium, { BackgroundColor3 = glowColor, BackgroundTransparency = glowTransparency })
+	play(lockIcon, EASE.Fast, { GroupTransparency = lockTransparency })
+end
+
+local function setKeyState(state)
+	keyState = state
+
+	if state == "focus" then
+		-- animated gradient border
+		keyGradient.Enabled = true
+		applyKeyLook(THEME.White, 0, 1.6, THEME.Accent, 0.9, 0.1)
+	elseif state == "idle" then
+		applyKeyLook(THEME.White, 0.9, 1.2, THEME.Accent, 1, 0.55)
+		task.delay(0.3, function()
+			if not destroyed and keyState == "idle" then
+				keyGradient.Enabled = false
+			end
+		end)
+	else
+		-- verifying / success / error: a solid colour border
+		local color = THEME.Accent
+		if state == "success" then
+			color = THEME.Success
+		elseif state == "error" then
+			color = THEME.Error
+		end
+		keyGradient.Enabled = false
+		keyStroke.Color = THEME.Accent
+		applyKeyLook(color, 0.05, 1.6, color, 0.9, 0.1)
+	end
+end
+
+--// CHECK BUTTON STATES --------------------------------------------------
+local spinnerLoop
+
+local function startSpinner()
+	if spinnerLoop then
+		spinnerLoop:Cancel()
+	end
+	spinnerGradient.Rotation = 0
+	spinnerLoop = TweenService:Create(
+		spinnerGradient,
+		TweenInfo.new(0.85, Enum.EasingStyle.Linear, Enum.EasingDirection.Out, -1),
+		{ Rotation = 360 }
+	)
+	spinnerLoop:Play()
+end
+
+local function stopSpinner()
+	if spinnerLoop then
+		spinnerLoop:Cancel()
+		spinnerLoop = nil
+	end
+end
+
+local function setCheckState(state)
+	if state == "verifying" then
+		swapText(checkLabel, "Verifying")
+		play(checkIcon, EASE.Fast, { GroupTransparency = 1 })
+		play(spinnerGroup, EASE.Fast, { GroupTransparency = 0 })
+		startSpinner()
+	elseif state == "success" then
+		swapText(checkLabel, "Verified")
+		play(spinnerGroup, EASE.Fast, { GroupTransparency = 1 })
+		play(checkIcon, EASE.Medium, { GroupTransparency = 0 })
+		play(checkFill, EASE.Medium, { BackgroundTransparency = 0 })
+		task.delay(0.2, stopSpinner)
+	else -- idle
+		swapText(checkLabel, "Check Key")
+		play(spinnerGroup, EASE.Fast, { GroupTransparency = 1 })
+		play(checkIcon, EASE.Fast, { GroupTransparency = 0 })
+		play(checkFill, EASE.Medium, { BackgroundTransparency = 1 })
+		task.delay(0.2, stopSpinner)
+	end
+end
+
+--// BUTTON INTERACTIONS --------------------------------------------------
+local function wireButton(btn, overlay, hoverTransparency)
+	local scale = btn:FindFirstChildOfClass("UIScale")
+
+	connect(btn.MouseEnter, function()
+		play(overlay, EASE.Fast, { BackgroundTransparency = hoverTransparency })
+	end)
+	connect(btn.MouseLeave, function()
+		play(overlay, EASE.Fast, { BackgroundTransparency = 1 })
+		play(scale, EASE.Fast, { Scale = 1 })
+	end)
+	connect(btn.MouseButton1Down, function()
+		play(scale, EASE.Press, { Scale = 0.97 })
+	end)
+	connect(btn.MouseButton1Up, function()
+		play(scale, EASE.Fast, { Scale = 1 })
+	end)
+end
+
+-- Close button has no overlay frame, so it tweens its own background
+do
+	local scale = closeBtn:FindFirstChildOfClass("UIScale")
+	connect(closeBtn.MouseEnter, function()
+		play(closeBtn, EASE.Fast, { BackgroundTransparency = 0.86 })
+		play(closeIcon, EASE.Fast, { GroupTransparency = 0 })
+	end)
+	connect(closeBtn.MouseLeave, function()
+		play(closeBtn, EASE.Fast, { BackgroundTransparency = 0.94 })
+		play(closeIcon, EASE.Fast, { GroupTransparency = 0.4 })
+		play(scale, EASE.Fast, { Scale = 1 })
+	end)
+	connect(closeBtn.MouseButton1Down, function()
+		play(scale, EASE.Press, { Scale = 0.92 })
+	end)
+	connect(closeBtn.MouseButton1Up, function()
+		play(scale, EASE.Fast, { Scale = 1 })
+	end)
+end
+
+wireButton(checkBtn, checkOverlay, 0.88)
+wireButton(copyBtn, copyOverlay, 0.9)
+
+--// SHAKE ----------------------------------------------------------------
+local function shake()
+	if shaking or destroyed then
+		return
+	end
+	shaking = true
+	local base = pos
+	for _, offset in ipairs({ 10, -9, 6, -4, 0 }) do
+		local tw = play(root, EASE.Shake, {
+			Position = UDim2.new(0.5, base.X + offset, 0.5, base.Y),
+		})
+		if not tw then
+			break
+		end
+		tw.Completed:Wait()
+		if destroyed or closing then
+			break
+		end
+	end
+	shaking = false
+end
+
+--// CLOSING --------------------------------------------------------------
+local stopDrag -- defined in the dragging section
+
+local function closeGui()
+	if closing or destroyed then
+		return
+	end
+	closing = true
+	stopDrag()
+
+	play(main, EASE.Medium, { GroupTransparency = 1 })
+	setShadow(1, 80, 10, EASE.Medium)
+	setScale(0.94, EASE.Medium)
+	play(root, EASE.Medium, { Position = UDim2.new(0.5, pos.X, 0.5, pos.Y + 10) })
+
+	task.wait(0.36)
+	if not destroyed then
+		gui:Destroy()
+	end
+end
+
+--// VERIFY FLOW ----------------------------------------------------------
+local function submit()
+	if busy or closing or not ready then
+		return
+	end
+
+	local raw = keyBox.Text
+
+	-- Empty input
+	if raw:gsub("%s", "") == "" then
+		setStatus("Please enter a key first", THEME.Error, "error")
+		setKeyState("error")
+		task.spawn(shake)
+		task.delay(0.7, function()
+			if destroyed or busy then
+				return
+			end
+			setKeyState(keyBox:IsFocused() and "focus" or "idle")
+		end)
+		return
+	end
+
+	busy = true
+	keyBox:ReleaseFocus()
+	keyBox.TextEditable = false
+
+	setPill("Verifying", THEME.Accent2)
+	setStatus("Verifying your key...", THEME.Accent2, "info")
+	setCheckState("verifying")
+	setKeyState("verifying")
+
+	task.wait(1)
+	if destroyed or closing then
+		return
+	end
+
+	if isValidKey(raw) then
+		setCheckState("success")
+		setPill("Unlocked", THEME.Success)
+		setStatus("Key accepted. Loading...", THEME.Success, "success")
+		setKeyState("success")
+		task.wait(1.1)
+		if destroyed or closing then
+			return
+		end
+
+		closeGui()
+
+		local ok, err = pcall(CONFIG.OnSuccess)
+		if not ok then
+			warn("[KeySystem] OnSuccess error: " .. tostring(err))
+		end
+	else
+		setCheckState("idle")
+		setPill("Denied", THEME.Error)
+		setStatus("That key isn't valid. Please try again.", THEME.Error, "error")
+		setKeyState("error")
+		shake()
+
+		task.wait(0.4)
+		if destroyed or closing then
+			return
+		end
+
+		setPill("Ready", THEME.Success)
+		keyBox.TextEditable = true
+		setKeyState("idle")
+		busy = false
+	end
+end
+
+--// COPY LINK FLOW -------------------------------------------------------
+local copyToken = 0
+
+local function showLinkBox()
+	linkBox.Text = CONFIG.KeyLink
+	if not linkBox.Visible then
+		linkBox.Visible = true
+		linkBox.BackgroundTransparency = 1
+		linkBox.TextTransparency = 1
+	end
+	play(footerText, EASE.Medium, { TextTransparency = 1 })
+	play(linkBox, EASE.Medium, { BackgroundTransparency = 0.94, TextTransparency = 0 })
+end
+
+local function hideLinkBox()
+	if linkBox.Visible then
+		play(linkBox, EASE.Medium, { BackgroundTransparency = 1, TextTransparency = 1 })
+		task.delay(0.35, function()
+			if not destroyed then
+				linkBox.Visible = false
+			end
+		end)
+		play(footerText, EASE.Medium, { TextTransparency = 0 })
+	end
+end
+
+local function copyLink()
+	if closing or not ready then
+		return
+	end
+
+	copyToken = copyToken + 1
+	local token = copyToken
+
+	if copyToClipboard(CONFIG.KeyLink) then
+		hideLinkBox()
+		swapText(copyLabel, "Copied", THEME.Success)
+		play(copyIcon, EASE.Fast, { GroupTransparency = 1 })
+		play(copiedIcon, EASE.Fast, { GroupTransparency = 0 })
+		play(copyStroke, EASE.Fast, { Color = THEME.Success, Transparency = 0.35 })
+		if not busy then
+			setStatus("Link copied. Open it in your browser.", THEME.Success, "info")
+		end
+
+		task.delay(1.8, function()
+			if destroyed or copyToken ~= token then
+				return
+			end
+			swapText(copyLabel, "Copy Link", THEME.Text)
+			play(copiedIcon, EASE.Fast, { GroupTransparency = 1 })
+			play(copyIcon, EASE.Fast, { GroupTransparency = 0 })
+			play(copyStroke, EASE.Medium, { Color = THEME.White, Transparency = 0.82 })
+		end)
+	else
+		-- Clipboard isn't available here: show the link so it can be selected by hand
+		showLinkBox()
+		play(copyStroke, EASE.Fast, { Color = THEME.Accent2, Transparency = 0.3 })
+		task.delay(1.2, function()
+			if destroyed or copyToken ~= token then
+				return
+			end
+			play(copyStroke, EASE.Medium, { Color = THEME.White, Transparency = 0.82 })
+		end)
+		if not busy then
+			setStatus("Can't auto-copy here. Select the link below.", THEME.Accent2, "info")
+		end
+	end
+end
+
+--// BUTTON / INPUT EVENTS ------------------------------------------------
+connect(checkBtn.MouseButton1Click, submit)
+connect(copyBtn.MouseButton1Click, copyLink)
+connect(closeBtn.MouseButton1Click, closeGui)
+
+connect(keyBox.Focused, function()
+	if not busy then
+		setKeyState("focus")
+	end
+end)
+
+connect(keyBox.FocusLost, function(enterPressed)
+	if busy then
+		return
+	end
+	setKeyState("idle")
+	if enterPressed then
+		submit()
+	end
+end)
+
+-- Clear an error message as soon as the player starts typing again
+connect(keyBox:GetPropertyChangedSignal("Text"), function()
+	if statusKind == "error" and not busy then
+		setStatus("Waiting for your key", THEME.SubText, "idle")
+		if keyState == "error" then
+			setKeyState(keyBox:IsFocused() and "focus" or "idle")
+		end
+	end
+end)
+
+-- Link box is read-only in practice: select everything on focus, undo edits
+connect(linkBox.Focused, function()
+	pcall(function()
+		linkBox.SelectionStart = 1
+		linkBox.CursorPosition = #linkBox.Text + 1
+	end)
+end)
+connect(linkBox:GetPropertyChangedSignal("Text"), function()
+	if linkBox.Text ~= CONFIG.KeyLink then
+		linkBox.Text = CONFIG.KeyLink
+	end
+end)
+
+--// DRAGGING -------------------------------------------------------------
+-- The window follows the pointer through a smoothed (exponential) follow
+-- while dragging. The per-frame connection exists ONLY during a drag and its
+-- short settle afterwards, then disconnects itself.
+local drag = {
+	active = false,
+	input = nil,
+	origin = Vector2.zero,
+	startPos = Vector2.zero,
+	target = Vector2.zero,
+	conn = nil,
+}
+
+-- Tracks whether the pointer is over the close button so a drag never starts from it
+local overClose = false
+connect(closeBtn.MouseEnter, function()
+	overClose = true
+end)
+connect(closeBtn.MouseLeave, function()
+	overClose = false
+end)
+
+local function grabFx(on)
+	if on then
+		setScale(1.02, EASE.Fast)
+		setShadow(0.25, 120, 24, EASE.Fast)
+		play(mainStroke, EASE.Fast, { Color = THEME.Accent, Transparency = 0.45 })
+	else
+		setScale(1, EASE.Medium)
+		setShadow(0.45, 80, 10, EASE.Medium)
+		play(mainStroke, EASE.Medium, { Color = THEME.White, Transparency = 0.88 })
+	end
+end
+
+local function stopStepping()
+	if drag.conn then
+		drag.conn:Disconnect()
+		drag.conn = nil
+	end
+end
+
+local endDrag
+
+local function step(dt)
+	-- Safety net: the button was released but we never saw the event
+	if drag.active
+		and drag.input
+		and drag.input.UserInputType == Enum.UserInputType.MouseButton1
+		and not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+	then
+		endDrag()
+	end
+
+	local alpha = 1 - math.exp(-dt * 26) -- frame-rate independent smoothing
+	pos = pos:Lerp(drag.target, alpha)
+
+	if not drag.active and (pos - drag.target).Magnitude < 0.2 then
+		pos = drag.target
+		applyPos(pos)
+		stopStepping()
+		return
+	end
+
+	applyPos(pos)
+end
+
+local function startDrag(input)
+	if drag.active or not ready or closing or shaking then
+		return
+	end
+
+	drag.active = true
+	drag.input = input
+	drag.origin = Vector2.new(input.Position.X, input.Position.Y)
+	drag.startPos = pos
+	drag.target = pos
+
+	grabFx(true)
+
+	if not drag.conn then
+		drag.conn = RunService.RenderStepped:Connect(step)
+	end
+end
+
+endDrag = function()
+	if not drag.active then
+		return
+	end
+	drag.active = false
+	drag.input = nil
+	if not closing then
+		grabFx(false)
+	end
+end
+
+stopDrag = function()
+	endDrag()
+	stopStepping()
+end
+
+connect(dragHandle.InputBegan, function(input)
+	local t = input.UserInputType
+	if t ~= Enum.UserInputType.MouseButton1 and t ~= Enum.UserInputType.Touch then
+		return
+	end
+	-- Never start a drag from the close button
+	if overClose then
+		return
+	end
+	startDrag(input)
+end)
+
+connect(UserInputService.InputChanged, function(input)
+	if not drag.active then
+		return
+	end
+	local t = input.UserInputType
+	if t == Enum.UserInputType.MouseMovement or (t == Enum.UserInputType.Touch and input == drag.input) then
+		local point = Vector2.new(input.Position.X, input.Position.Y)
+		drag.target = clampPos(drag.startPos + (point - drag.origin))
+	end
+end)
+
+connect(UserInputService.InputEnded, function(input)
+	if not drag.active or not drag.input then
+		return
+	end
+	local sameTouch = input == drag.input
+	local sameMouse = input.UserInputType == Enum.UserInputType.MouseButton1
+		and drag.input.UserInputType == Enum.UserInputType.MouseButton1
+	if sameTouch or sameMouse then
+		endDrag()
+	end
+end)
+
+connect(UserInputService.WindowFocusReleased, endDrag)
+
+--// RESPONSIVE EVENTS ----------------------------------------------------
+connect(gui:GetPropertyChangedSignal("AbsoluteSize"), function()
+	applyFit()
+	if ready and not drag.active and not shaking and not closing then
+		pos = clampPos(pos)
+		applyPos(pos)
+	end
+end)
+
+--// CURSOR ---------------------------------------------------------------
+-- Keeps the mouse visible and unlocked while the GUI is open. This is
+-- event-driven (no per-frame loop): it only reacts if a game script hides or
+-- locks the mouse again.
+local function showCursor()
+	pcall(function()
+		if not UserInputService.MouseIconEnabled then
+			UserInputService.MouseIconEnabled = true
+		end
+		if UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default then
+			UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+		end
+	end)
+end
+
+showCursor()
+connect(UserInputService:GetPropertyChangedSignal("MouseBehavior"), showCursor)
+connect(UserInputService:GetPropertyChangedSignal("MouseIconEnabled"), showCursor)
+
+--// CLEANUP --------------------------------------------------------------
+local function cleanup()
+	if destroyed then
+		return
+	end
+	destroyed = true
+
+	stopStepping()
+	drag.active = false
+	drag.input = nil
+
+	stopSpinner()
+	for _, tw in ipairs(loopTweens) do
+		tw:Cancel()
+	end
+	for _, slot in pairs(activeTweens) do
+		for _, tw in pairs(slot) do
+			tw:Cancel()
+		end
+	end
+	table.clear(loopTweens)
+	table.clear(activeTweens)
+
+	for _, c in ipairs(connections) do
+		c:Disconnect()
+	end
+	table.clear(connections)
+
+	-- Give the mouse back to the game exactly as it was
+	pcall(function()
+		UserInputService.MouseIconEnabled = originalMouseIcon
+		UserInputService.MouseBehavior = originalMouseBehavior
+	end)
+end
+
+-- Runs when this GUI is destroyed by anything: closing, re-running the script, etc.
+-- (Connected directly so it is not removed by the cleanup loop above.)
+gui.Destroying:Connect(cleanup)
+
+--// AMBIENT ANIMATIONS ---------------------------------------------------
+do
+	local sine = Enum.EasingStyle.Sine
+	local inOut = Enum.EasingDirection.InOut
+
+	-- flowing gradient on the accent line and the primary button
+	accentLineGradient.Offset = Vector2.new(-0.35, 0)
+	loop(accentLineGradient, TweenInfo.new(3.2, sine, inOut, -1, true), { Offset = Vector2.new(0.35, 0) })
+
+	checkGradient.Offset = Vector2.new(-0.3, 0)
+	loop(checkGradient, TweenInfo.new(3.6, sine, inOut, -1, true), { Offset = Vector2.new(0.3, 0) })
+
+	-- focus border gradient slowly rotates
+	loop(keyGradient, TweenInfo.new(6, Enum.EasingStyle.Linear, Enum.EasingDirection.Out, -1), { Rotation = 360 })
+
+	-- ambient glows breathe, out of phase with each other
+	loop(glowTop, TweenInfo.new(4.5, sine, inOut, -1, true), { BackgroundTransparency = 0.86 })
+	loop(glowBottom, TweenInfo.new(5.5, sine, inOut, -1, true), { BackgroundTransparency = 0.9 })
+
+	-- status pill pulse ring
+	loop(pillRing, TweenInfo.new(1.8, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, -1), {
+		Size = UDim2.fromOffset(22, 22),
+		BackgroundTransparency = 1,
+	})
+end
+
+--// OPEN ANIMATION -------------------------------------------------------
+applyFit()
+targetMult = 0.92
+cardScale.Scale = fit * targetMult
+root.Position = UDim2.new(0.5, 0, 0.5, 16)
+
+play(main, EASE.Slow, { GroupTransparency = 0 })
+setShadow(0.45, 80, 10, EASE.Slow)
+setScale(1, EASE.Pop)
+play(root, EASE.Slow, { Position = UDim2.new(0.5, 0, 0.5, 0) })
+
+task.delay(0.65, function()
+	if not destroyed then
+		ready = true
+		applyPos(pos)
+	end
+end)
